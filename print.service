@@ -11,7 +11,10 @@ WorkingDirectory=/home/nuc/fastapi-print-server
 EnvironmentFile=/home/nuc/fastapi-print-server/.env
 
 # Keep worker count modest for small print-server hardware.
-ExecStart=/usr/bin/python3 -m gunicorn app:app --workers 2 --worker-class uvicorn.workers.UvicornWorker --bind 0.0.0.0:8080 --worker-tmp-dir /dev/shm
+ExecStart=/usr/bin/python3 -m gunicorn app:app \
+                           --workers 2 \
+                           --worker-class uvicorn.workers.UvicornWorker \
+                           --bind 0.0.0.0:8080 --worker-tmp-dir /dev/shm
 
 Restart=always
 RestartSec=3

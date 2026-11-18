@@ -1,0 +1,19 @@
+services:
+  print-server:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        GIT_REPO: https://github.com/normal-engineering/fastapi-print-server.git
+        GIT_REF: main
+    ports:
+      - "6000:6000"
+    environment:
+      PYTHONUNBUFFERED: "1"
+    volumes:
+      - print-jobs:/var/spool/testprint
+    restart: unless-stopped
+    init: true
+
+volumes:
+  print-jobs:
