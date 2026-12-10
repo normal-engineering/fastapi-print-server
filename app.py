@@ -6,6 +6,8 @@ import tempfile
 
 from pydantic import TypeAdapter
 from typing import Any, TypedDict
+import logging
+import re
 import subprocess
 import os
 
@@ -52,29 +54,113 @@ class PrintJob(TypedDict):
     device_id: str
     printer: str
 
+logger = logging.getLogger(__name__)
+
+
+def _norm_printer_name(name: str) -> str:
+    text = re.sub(r"[\s\-]+", "_", (name or "").strip())
+    return re.sub(r"_+", "_", text).strip("_").lower()
+
+
+def _filter_printer_names(names) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in names:
+        name = str(raw or "").strip()
+        if not name or name.lower() == "destination":
+            continue
+        if "@" in name:
+            continue
+        if name in seen:
+            continue
+        seen.add(name)
+        out.append(name)
+    return out
+
+
+def resolve_cups_printer_name(requested, available, default=None) -> str:
+    """Map a devices.json printer name onto a CUPS queue.
+
+    Same rules as ``df_production`` ``connectors.cups_print.resolve_cups_printer_name``:
+    exact name, then a unique hyphen/underscore fold, then a unique substring,
+    then the CUPS default. A real miss is 404 with the same detail string the
+    API raises as ``FileNotFoundError``.
+    """
+    names = _filter_printer_names(available)
+    if not names:
+        raise HTTPException(status_code=503, detail="No printers found in CUPS")
+
+    target = (requested or "").strip() or None
+    if target is None:
+        override = (os.environ.get("PRINT_CUPS_PRINTER") or "").strip()
+        if override:
+            if override in names:
+                return override
+            raise HTTPException(
+                status_code=404,
+                detail=(
+                    f"PRINT_CUPS_PRINTER={override!r} is not a local CUPS queue "
+                    f"({', '.join(names)})"
+                ),
+            )
+        if default and default in names:
+            return default
+        return names[0]
+    if target in names:
+        return target
+
+    wanted = _norm_printer_name(target)
+    equal = [n for n in names if _norm_printer_name(n) == wanted]
+    if len(equal) == 1:
+        logger.info("CUPS printer %r matched local queue %r", target, equal[0])
+        return equal[0]
+
+    contained = [
+        n
+        for n in names
+        if wanted and (wanted in _norm_printer_name(n) or _norm_printer_name(n) in wanted)
+    ]
+    if len(contained) == 1:
+        logger.info("CUPS printer %r matched local queue %r", target, contained[0])
+        return contained[0]
+
+    if default and default in names:
+        logger.warning(
+            "CUPS printer %r not found among %s; using default %r",
+            target,
+            names,
+            default,
+        )
+        return default
+
+    raise HTTPException(
+        status_code=404,
+        detail=f"Printer '{target}' not found in local CUPS ({', '.join(names)})",
+    )
+
+
 def print_file_with_cups(file_path: str, printer_name: str = None):
     """Sends a file to a CUPS printer."""
     try:
         conn = cups.Connection()
-        printers = conn.getPrinters()
-
-        if not printers:
-            raise HTTPException(status_code=503, detail="No printers found in CUPS")
-
-        # Use a default printer if none is specified, or validate the specified one
-        if printer_name is None:
-            printer_name = list(printers.keys())[0] # Use the first available printer
-        elif printer_name not in printers:
-            raise HTTPException(status_code=404, detail=f"Printer '{printer_name}' not found")
-
-        # The printFile method handles various file formats (text, PDF, images, etc.)
-        job_id = conn.printFile(printer_name, file_path, f"FastAPI Job: {os.path.basename(file_path)}", {})
-        return {"message": "Print job submitted successfully", "job_id": job_id, "printer": printer_name}
-
+        printers = conn.getPrinters() or {}
+        default = conn.getDefault() if hasattr(conn, "getDefault") else None
     except cups.IPPError as e:
         raise HTTPException(status_code=500, detail=f"CUPS IPPError: {e.message}")
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"An unexpected error occurred: {str(e)}")
+
+    target = resolve_cups_printer_name(printer_name, printers.keys(), default)
+
+    try:
+        # The printFile method handles various file formats (text, PDF, images, etc.)
+        job_id = conn.printFile(target, file_path, f"FastAPI Job: {os.path.basename(file_path)}", {})
+    except cups.IPPError as e:
+        raise HTTPException(status_code=500, detail=f"CUPS IPPError: {e.message}")
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"An unexpected error occurred: {str(e)}")
+
+    return {"message": "Print job submitted successfully", "job_id": job_id, "printer": target}
 
 
 @app.get("/")
@@ -107,6 +193,8 @@ async def print_pdf(
         result = print_file_with_cups(temp_filename, printer)
         return result
 
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Print failed: {str(e)}")
 
@@ -137,6 +225,8 @@ async def print_pdf_from_bucket(request:Request):
             result = print_file_with_cups(file, req['printer'])
             return result
 
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Print failed: {str(e)}")
 
